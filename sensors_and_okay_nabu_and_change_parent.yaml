@@ -1,0 +1,481 @@
+substitutions:
+  name: igor-jensen-1
+  friendly_name: Igor Jensen 1
+
+  # Local wake-word model
+  wake_word_model: okay_nabu
+
+  # I2S microphone pins
+  i2s_bclk_pin: GPIO6
+  i2s_lrclk_pin: GPIO7
+  i2s_din_pin: GPIO5
+
+
+############################
+# ESPHome
+############################
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2024.7.0
+
+  on_boot:
+
+    # --------------------------------------------------------
+    # EARLY BOOT
+    # Power sensor/microphone rail before I2C initializes.
+    # --------------------------------------------------------
+    - priority: 1100.0
+      then:
+        - lambda: |-
+            gpio_reset_pin(GPIO_NUM_19);
+            gpio_set_direction(GPIO_NUM_19, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_19, 1);
+            vTaskDelay(pdMS_TO_TICKS(100));
+
+    # --------------------------------------------------------
+    # LATE BOOT
+    # Start local wake-word processing after hardware settles.
+    # --------------------------------------------------------
+    - priority: -100.0
+      then:
+        - light.turn_off:
+            id: board_led
+            transition_length: 0s
+
+        - delay: 1s
+
+        - micro_wake_word.start:
+
+
+############################
+# Packages
+############################
+
+packages:
+  generic: !include include/generic.yaml
+  thread_MTD: !include include/thread_mtd.yaml
+
+
+############################
+# OpenThread
+############################
+
+# Keep the lower radio power that resolved the brownout.
+openthread:
+  output_power: "-15dB"
+
+
+############################
+# ESP32
+############################
+
+esp32:
+  board: esp32-c6-devkitm-1
+
+  framework:
+    type: esp-idf
+
+
+############################
+# I2S microphone bus
+############################
+
+i2s_audio:
+  - id: my_i2s_audio
+    i2s_bclk_pin: ${i2s_bclk_pin}
+    i2s_lrclk_pin: ${i2s_lrclk_pin}
+
+
+############################
+# I2S microphone
+############################
+
+microphone:
+  - platform: i2s_audio
+    id: igor_mic
+
+    i2s_audio_id: my_i2s_audio
+    i2s_din_pin: ${i2s_din_pin}
+
+    adc_type: external
+    pdm: false
+
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    channel: left
+    use_apll: false
+
+
+############################
+# Local wake-word detection
+############################
+
+micro_wake_word:
+  id: wake_word_engine
+
+  microphone:
+    microphone: igor_mic
+    channels: 0
+    gain_factor: 2
+
+  models:
+    - model: ${wake_word_model}
+      id: local_wake_word
+      internal: true
+      probability_cutoff: "0.95"
+
+  # Continue listening after each detection.
+  stop_after_detection: false
+
+  on_wake_word_detected:
+    then:
+
+      # Log locally.
+      - logger.log:
+          format: 'Wake word detected: "%s"'
+          args:
+            - "wake_word.c_str()"
+
+      # Toggle board LED.
+      - light.toggle:
+          id: board_led
+          transition_length: 0s
+
+      # ------------------------------------------------------
+      # IMPORTANT:
+      #
+      # Send ONLY a tiny Home Assistant event.
+      #
+      # No microphone stream.
+      # No PCM audio.
+      # No Voice Assistant pipeline.
+      # ------------------------------------------------------
+      - homeassistant.event:
+          event: esphome.wake_word_detected
+
+          data:
+            device: "${name}"
+            friendly_name: "${friendly_name}"
+            wake_word: "Okay Nabu"
+
+
+############################
+# External components
+############################
+
+external_components:
+
+  # Thread TX-power control
+  - source:
+      type: git
+      url: https://github.com/EwoutBergsma/ESPHome-Thread-Transmit-Power-External-Component
+      ref: main
+
+    components:
+      - openthread_transmit_power
+
+    refresh: 0s
+
+  # Thread preferred-parent support
+  - source:
+      type: git
+      url: https://github.com/EwoutBergsma/ESPHome-Thread-ED-Switch-Parent
+      ref: main
+
+    components:
+      - thread_preferred_parent
+      - thread_parent_info
+
+    refresh: 0s
+
+
+############################
+# OpenThread transmit power
+############################
+
+openthread_transmit_power:
+  id: my_power
+  power: 0
+
+
+number:
+  - platform: template
+    name: "Thread Power Level"
+    id: power_level_input
+
+    initial_value: -15
+    min_value: -20
+    max_value: 20
+    step: 1
+
+    optimistic: true
+
+    set_action:
+      - lambda: |-
+          id(my_power).set_tx_power((int8_t)x);
+
+
+############################
+# Thread parent information
+############################
+
+text_sensor:
+  - platform: thread_parent_info
+    update_interval: 30s
+
+    parent_extaddr:
+      name: "Parent Extended Address"
+
+    parent_rloc16:
+      name: "Parent RLOC16"
+
+
+############################
+# Thread preferred parent
+############################
+
+thread_preferred_parent:
+  id: preferred_parent
+
+  parent_extaddr: "00124b0001abcdef"
+
+  max_attempts: 3
+  retry_interval: 8s
+  selected_attach_timeout: 16s
+
+  parent_request_unicast: false
+
+  early_attach_on_target: true
+  early_attach_delay: 500ms
+
+  require_selected_parent_hook: true
+  log_parent_responses: true
+
+
+############################
+# Buttons
+############################
+
+button:
+
+  - platform: template
+    name: "${friendly_name} Switch Thread Parent"
+
+    on_press:
+      - lambda: |-
+          id(preferred_parent).request_switch();
+
+
+############################
+# Thread preferred parent
+# input
+############################
+
+text:
+  - platform: template
+    name: "Thread Preferred Parent ExtAddr"
+
+    optimistic: true
+    min_length: 0
+    max_length: 23
+    mode: text
+
+    set_action:
+      - lambda: |-
+          id(preferred_parent).set_parent_extaddr(x);
+
+
+############################
+# I2C
+############################
+
+i2c:
+  id: i2c_bus
+
+  sda: GPIO21
+  scl: GPIO22
+
+  frequency: 400kHz
+  scan: true
+
+
+############################
+# Sensor / microphone power
+############################
+
+switch:
+  - platform: gpio
+    id: sensor_power
+
+    name: "Sensor Power"
+
+    pin: GPIO19
+
+    restore_mode: ALWAYS_ON
+    internal: true
+
+
+############################
+# Sensors
+############################
+
+sensor:
+
+  ##########################
+  # SHT40
+  ##########################
+
+  - platform: sht4x
+    address: 0x44
+    update_interval: 10s
+
+    temperature:
+      name: "SHT40 Temperature"
+      id: sht40_temperature
+
+    humidity:
+      name: "SHT40 Humidity"
+      id: sht40_humidity
+
+
+  ##########################
+  # DPS368 / DPS310
+  ##########################
+
+  - platform: dps310
+    address: 0x77
+    update_interval: 10s
+
+    temperature:
+      name: "DPS368 Internal Temperature"
+
+    pressure:
+      name: "DPS368 Pressure"
+
+
+  ##########################
+  # SGP41
+  ##########################
+
+  - platform: sgp4x
+    update_interval: 10s
+
+    voc:
+      name: "SGP40 VOC Index"
+
+    compensation:
+      temperature_source: sht40_temperature
+      humidity_source: sht40_humidity
+
+
+  ##########################
+  # VEML7700
+  ##########################
+
+  - platform: veml7700
+    address: 0x10
+    update_interval: 10s
+
+    ambient_light:
+      name: "VEML7700 Ambient Light"
+
+    full_spectrum:
+      name: "VEML7700 Full Spectrum"
+
+    infrared:
+      name: "VEML7700 Infrared"
+
+    ambient_light_counts:
+      name: "VEML7700 Ambient Light Counts"
+
+    full_spectrum_counts:
+      name: "VEML7700 Full Spectrum Counts"
+
+
+  ##########################
+  # AS7341
+  ##########################
+
+  - platform: as7341
+    address: 0x39
+    update_interval: 10s
+
+    f1:
+      name: "AS7341 F1 415nm"
+
+    f2:
+      name: "AS7341 F2 445nm"
+
+    f3:
+      name: "AS7341 F3 480nm"
+
+    f4:
+      name: "AS7341 F4 515nm"
+
+    f5:
+      name: "AS7341 F5 555nm"
+
+    f6:
+      name: "AS7341 F6 590nm"
+
+    f7:
+      name: "AS7341 F7 630nm"
+
+    f8:
+      name: "AS7341 F8 680nm"
+
+    clear:
+      name: "AS7341 Clear"
+
+    nir:
+      name: "AS7341 NIR"
+
+
+  ##########################
+  # Microphone level sensors
+  ##########################
+
+  - platform: sound_level
+
+    microphone:
+      microphone: igor_mic
+      channels: 0
+      bits_per_sample: 16
+
+    # micro_wake_word keeps the microphone running.
+    # sound_level just observes the existing stream.
+    passive: true
+
+    measurement_duration: 1s
+
+    peak:
+      name: "Microphone Peak Loudness"
+
+    rms:
+      name: "Microphone Average Loudness"
+
+
+############################
+# Board LED
+############################
+
+output:
+  - platform: ledc
+    id: board_led_pwm
+
+    pin: GPIO15
+    frequency: 1000Hz
+
+
+light:
+  - platform: monochromatic
+    id: board_led
+
+    name: "Board LED"
+
+    output: board_led_pwm
+
+    default_transition_length: 0s
+    restore_mode: RESTORE_DEFAULT_ON
